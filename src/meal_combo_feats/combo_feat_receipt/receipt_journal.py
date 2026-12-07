@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,32 @@ from meal_combo_feats.core import commit_json_frame, open_meal_store
 from meal_combo_feats.meal_batch_packer.contracts import PackedMealBatch
 from meal_combo_feats.menu_schema_catalog.contracts import MenuSchemaEdition
 from meal_combo_feats.rush_timeout_fallback.contracts import FallbackDecision
-from .contracts import ComboReceiptRecord, ReceiptSummaryStats
+from .contracts import ComboReceiptRecord, IssuedFeatureRecord, ReceiptSummaryStats
+
+
+def _row_to_issued_record(row: sqlite3.Row) -> IssuedFeatureRecord:
+    return IssuedFeatureRecord(
+        request_id=str(row["request_id"]),
+        event_seq=int(row["event_seq"]),
+        store_id=str(row["store_id"]),
+        edition_id=str(row["edition_id"]),
+        schema_digest=str(row["schema_digest"]),
+        downgrade_mask=int(row["downgrade_mask"]),
+        fallback_tier=str(row["fallback_tier"]),
+        feature_vector=[float(x) for x in json.loads(str(row["feature_vector_json"]))],
+        batch_id=str(row["batch_id"]),
+        issued_at_ms=int(row["issued_at_ms"]),
+    )
+
+
+def lookup_issued_feature(db_path: str | Path, request_id: str) -> IssuedFeatureRecord | None:
+    """Return the immutable issuance for a request, or None when never issued."""
+    with open_meal_store(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM feature_issuance_journal WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+    return _row_to_issued_record(row) if row is not None else None
 
 
 def persist_combo_receipt(
@@ -20,8 +46,14 @@ def persist_combo_receipt(
     leakage_dropped: int,
     psi_score: float,
     cache_epoch: int,
-) -> ComboReceiptRecord:
-    """Persist packed batch snapshot and feature audit receipt inside SQLite WAL."""
+) -> tuple[ComboReceiptRecord, bool]:
+    """Persist packed batch snapshot and feature audit receipt inside SQLite WAL.
+
+    Idempotent on ``request_id``: when the request was already issued, the
+    existing audit row, snapshot and issuance journal are returned untouched
+    and no second event is appended. The boolean flag is ``True`` only for the
+    first, freshly committed issuance.
+    """
     now_ms = int(time.time() * 1000)
     first_vec = batch.rows[0].feature_vector if batch.rows else []
     detail = {
@@ -36,6 +68,33 @@ def persist_combo_receipt(
     with open_meal_store(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            existing = conn.execute(
+                "SELECT event_seq FROM feature_issuance_journal WHERE request_id = ?",
+                (fallback.request_id,),
+            ).fetchone()
+            if existing is not None:
+                conn.execute("ROLLBACK")
+                prior = conn.execute(
+                    "SELECT * FROM meal_audit_events WHERE event_seq = ?",
+                    (int(existing["event_seq"]),),
+                ).fetchone()
+                prior_detail = json.loads(prior["detail_json"])
+                record = ComboReceiptRecord(
+                    event_seq=int(prior["event_seq"]),
+                    request_id=str(prior["request_id"]),
+                    store_id=str(prior["store_id"]),
+                    edition_id=str(prior["edition_id"]),
+                    schema_digest=str(prior["schema_digest"]),
+                    downgrade_mask=int(prior["downgrade_mask"]),
+                    leakage_dropped=int(prior["leakage_dropped"]),
+                    psi_score=float(prior["psi_score"]),
+                    cache_epoch=int(prior["cache_epoch"]),
+                    fallback_tier=str(prior_detail.get("fallback_tier", "UNKNOWN")),
+                    feature_vector=[float(x) for x in prior_detail.get("feature_vector", [])],
+                    recorded_at_ms=int(prior["recorded_at_ms"]),
+                )
+                return record, False
+
             conn.execute(
                 """
                 INSERT OR REPLACE INTO combo_feat_snapshots (
@@ -75,6 +134,27 @@ def persist_combo_receipt(
                 ),
             )
             seq_id = int(cur.lastrowid or 0)
+            conn.execute(
+                """
+                INSERT INTO feature_issuance_journal (
+                    request_id, event_seq, store_id, edition_id, schema_digest,
+                    downgrade_mask, fallback_tier, feature_vector_json,
+                    batch_id, issued_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fallback.request_id,
+                    seq_id,
+                    fallback.store_id,
+                    edition.edition_id,
+                    edition.schema_digest,
+                    fallback.downgrade_mask,
+                    fallback.fallback_tier,
+                    json.dumps(list(first_vec), ensure_ascii=False, sort_keys=True),
+                    batch.batch_id,
+                    now_ms,
+                ),
+            )
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -93,7 +173,7 @@ def persist_combo_receipt(
         fallback_tier=fallback.fallback_tier,
         feature_vector=list(first_vec),
         recorded_at_ms=now_ms,
-    )
+    ), True
 
 
 def query_receipt_rows(db_path: str | Path, limit: int = 50) -> list[ComboReceiptRecord]:

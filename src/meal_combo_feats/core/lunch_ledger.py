@@ -21,6 +21,10 @@ class StaleMenuRevisionError(LunchLedgerError):
     """Raised when optimistic locking detects a stale expected_revision."""
 
 
+class StaleStorePriorError(LunchLedgerError):
+    """Raised when a store prior is bound to a different schema_digest than the active edition."""
+
+
 _DDL_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS menu_schema_editions (
@@ -59,6 +63,40 @@ _DDL_STATEMENTS = (
         detail_json TEXT NOT NULL,
         recorded_at_ms INTEGER NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS store_prior_registry (
+        store_id TEXT NOT NULL,
+        schema_digest TEXT NOT NULL,
+        edition_id TEXT NOT NULL,
+        prior_vector_json TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (store_id, schema_digest)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS feature_issuance_journal (
+        request_id TEXT PRIMARY KEY,
+        event_seq INTEGER NOT NULL,
+        store_id TEXT NOT NULL,
+        edition_id TEXT NOT NULL,
+        schema_digest TEXT NOT NULL,
+        downgrade_mask INTEGER NOT NULL,
+        fallback_tier TEXT NOT NULL,
+        feature_vector_json TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        issued_at_ms INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_audit_request_id
+    ON meal_audit_events(request_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_store_prior_digest
+    ON store_prior_registry(schema_digest)
     """,
 )
 

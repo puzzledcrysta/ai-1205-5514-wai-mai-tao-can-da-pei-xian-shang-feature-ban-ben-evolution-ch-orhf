@@ -51,8 +51,8 @@ class TestRushTimeoutFallback(unittest.TestCase):
         self.assertEqual(dec.downgrade_mask, 0)
         self.assertEqual(dec.fallback_tier, "TIER_0_HEALTHY_LIVE")
 
-    def test_rush_timeout_sets_bitmask_and_store_prior(self) -> None:
-        """rush timeout must raise explicit BIT_RUSH_TIMEOUT flag and switch to deterministic prior."""
+    def test_rush_timeout_sets_bitmask_and_arbitrates_slots(self) -> None:
+        """rush timeout raises BIT_RUSH_TIMEOUT; supported live slots survive, weak slots use prior."""
         dec = self.router.resolve_fallback(
             request_id="req_slow",
             store_id="store_cbd",
@@ -64,9 +64,53 @@ class TestRushTimeoutFallback(unittest.TestCase):
         )
         self.assertTrue(dec.is_degraded)
         self.assertTrue(dec.downgrade_mask & BIT_RUSH_TIMEOUT)
+        self.assertTrue(dec.late_click_cutoff)
+        # seq_len=3 supports all 5 slot thresholds (2,2,1,2,1) -> live retained.
+        self.assertEqual(dec.fallback_tier, "TIER_3_TIMEOUT_LIVE_RETAINED")
+        self.assertEqual(dec.live_slots_retained, 5)
+        self.assertEqual(dec.prior_slots_applied, 0)
+        self.assertEqual(dec.resolved_vector, [0.8, 0.7, 0.6, 0.5, 0.4])
+        self.assertEqual(len(dec.slot_arbitrations), 5)
+        self.assertTrue(all(s.source == "LIVE" for s in dec.slot_arbitrations))
+
+    def test_rush_timeout_single_click_keeps_ratio_slots_priors_zscore_slots(self) -> None:
+        """One accepted click: ratio slots stay live, z-score/entropy slots fall back to prior."""
+        dec = self.router.resolve_fallback(
+            request_id="req_slow_one",
+            store_id="store_cbd",
+            live_vector=[0.8, 0.7, 0.6, 0.5, 0.4],
+            seq_len=1,
+            elapsed_ms=39.2,
+            psi_report=self.healthy_psi,
+            edition=self.edition,
+        )
+        self.assertEqual(dec.fallback_tier, "TIER_3_TIMEOUT_PARTIAL_LIVE")
+        self.assertEqual(dec.live_slots_retained, 2)  # spicy_ratio, drink_pair_rate
+        self.assertEqual(dec.prior_slots_applied, 3)  # price z, kcal z, entropy
+        sources = [s.source for s in dec.slot_arbitrations]
+        self.assertEqual(
+            sources,
+            ["STORE_PRIOR", "STORE_PRIOR", "LIVE", "STORE_PRIOR", "LIVE"],
+        )
+        # Live ratio slots keep their computed taste values.
+        self.assertEqual(dec.resolved_vector[2], 0.6)
+        self.assertEqual(dec.resolved_vector[4], 0.4)
+
+    def test_rush_timeout_no_clicks_fully_uses_store_prior(self) -> None:
+        dec = self.router.resolve_fallback(
+            request_id="req_slow_zero",
+            store_id="store_cbd",
+            live_vector=[0.8, 0.7, 0.6, 0.5, 0.4],
+            seq_len=0,
+            elapsed_ms=39.2,
+            psi_report=self.healthy_psi,
+            edition=self.edition,
+        )
         self.assertEqual(dec.fallback_tier, "TIER_3_TIMEOUT_STORE_PRIOR")
-        self.assertEqual(len(dec.resolved_vector), 5)
+        self.assertEqual(dec.live_slots_retained, 0)
+        self.assertEqual(dec.prior_slots_applied, 5)
         self.assertNotEqual(dec.resolved_vector, [0.8, 0.7, 0.6, 0.5, 0.4])
+        self.assertEqual(len(dec.resolved_vector), 5)
 
     def test_psi_drift_triggers_damped_blend_tier(self) -> None:
         drift_psi = TastePsiReport(
@@ -129,7 +173,7 @@ class TestRushTimeoutFallback(unittest.TestCase):
             request_id="req_vip",
             store_id="store_vip",
             live_vector=[0.9, 0.9, 0.9, 0.9, 0.9],
-            seq_len=2,
+            seq_len=0,
             elapsed_ms=50.0,
             psi_report=self.healthy_psi,
             edition=self.edition,

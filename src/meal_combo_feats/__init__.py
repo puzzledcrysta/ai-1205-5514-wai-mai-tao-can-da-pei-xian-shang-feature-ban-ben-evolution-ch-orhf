@@ -12,6 +12,7 @@ from meal_combo_feats.meal_batch_packer import MealBatchPackerService
 from meal_combo_feats.menu_schema_catalog import MenuSchemaCatalogService
 from meal_combo_feats.order_watermark_guard import OrderWatermarkGuardService
 from meal_combo_feats.rush_timeout_fallback import RushTimeoutFallbackService
+from meal_combo_feats.store_prior_registry import StorePriorRegistryService
 from meal_combo_feats.taste_psi_monitor import TastePsiMonitorService
 
 
@@ -33,8 +34,13 @@ class MealComboFeaturePipeline:
             psi_threshold=float(self.defaults.get("psi_alert_threshold", 0.25)),
             psi_epsilon=float(self.defaults.get("psi_epsilon", 1e-6)),
         )
+        # Durable store priors survive restarts but are keyed by schema_digest,
+        # so an old prior can never backfill a new-edition order.
+        self.prior_registry = StorePriorRegistryService(self.db_path)
         self.fallback_router = RushTimeoutFallbackService(
             default_deadline_ms=float(self.defaults.get("rush_deadline_ms", 25.0)),
+            db_path=self.db_path,
+            prior_registry=self.prior_registry,
         )
         self.batch_packer = MealBatchPackerService(
             max_steps=min(8, int(self.defaults.get("max_seq_len", 16))),
@@ -66,12 +72,75 @@ class MealComboFeaturePipeline:
         out["cache_invalidations"] = invalidated
         return out
 
+    def register_store_prior(self, store_id: str, prior_vector: list[float]) -> dict[str, Any]:
+        """Durably bind a store prior to the currently active edition digest."""
+        edition = self.catalog.get_active_edition()
+        record = self.prior_registry.register_prior(
+            store_id=store_id,
+            edition=edition,
+            prior_vector=prior_vector,
+        )
+        return record.to_dict()
+
+    def _build_replay_response(self, issuance: Any) -> dict[str, Any]:
+        """Reconstruct the response for a retried request solely from its immutable issuance."""
+        stored = issuance.to_dict()
+        return {
+            "request_id": stored["request_id"],
+            "edition_id": stored["edition_id"],
+            "schema_digest": stored["schema_digest"],
+            "idempotent_replay": True,
+            "replay_reason": "FEATURE_ALREADY_ISSUED_RETRY_FROZEN",
+            "fallback": {
+                "request_id": stored["request_id"],
+                "store_id": stored["store_id"],
+                "schema_digest": stored["schema_digest"],
+                "downgrade_mask": stored["downgrade_mask"],
+                "is_degraded": bool(stored["downgrade_mask"] & 7),
+                "fallback_tier": stored["fallback_tier"],
+                "resolved_vector": list(stored["feature_vector"]),
+            },
+            "packed_batch": {
+                "batch_id": stored["batch_id"],
+                "edition_id": stored["edition_id"],
+                "schema_digest": stored["schema_digest"],
+                "rows": [
+                    {
+                        "request_id": stored["request_id"],
+                        "valid_row": True,
+                        "downgrade_mask": stored["downgrade_mask"],
+                        "feature_vector": list(stored["feature_vector"]),
+                    }
+                ],
+            },
+            "receipt": {
+                "event_seq": stored["event_seq"],
+                "request_id": stored["request_id"],
+                "store_id": stored["store_id"],
+                "edition_id": stored["edition_id"],
+                "schema_digest": stored["schema_digest"],
+                "downgrade_mask": stored["downgrade_mask"],
+                "fallback_tier": stored["fallback_tier"],
+                "feature_vector": list(stored["feature_vector"]),
+                "recorded_at_ms": stored["issued_at_ms"],
+            },
+            "issued_feature": stored,
+        }
+
     def process_request(
         self,
         request_payload: dict[str, Any],
         target_batch_size: int = 1,
     ) -> dict[str, Any]:
         req_id = str(request_payload.get("request_id") or "req_anon")
+
+        # Idempotency guard: once a request has been packed and its receipt
+        # issued, any retry returns the frozen issuance verbatim. Late clicks
+        # carried by the retry and any menu republish cannot alter it.
+        already_issued = self.receipts.get_issuance(req_id)
+        if already_issued is not None:
+            return self._build_replay_response(already_issued)
+
         store_id = str(request_payload.get("store_id") or "store_default")
         cutoff_ts = int(request_payload.get("order_cutoff_ts") or 1733371200000)
         elapsed_ms = float(request_payload.get("elapsed_ms") or 5.0)
@@ -118,7 +187,7 @@ class MealComboFeaturePipeline:
             fallbacks=[fallback],
             target_batch_size=target_batch_size,
         )
-        receipt = self.receipts.record_issuance(
+        receipt, freshly_issued = self.receipts.issue_once(
             edition=edition,
             batch=packed,
             fallback=fallback,
@@ -130,6 +199,7 @@ class MealComboFeaturePipeline:
             "request_id": req_id,
             "edition_id": edition.edition_id,
             "schema_digest": edition.schema_digest,
+            "idempotent_replay": not freshly_issued,
             "bridged_fields_count": bridged_count,
             "watermark": wm_report.to_dict(),
             "sequence_features": seq_feats.to_dict(),

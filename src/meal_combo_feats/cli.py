@@ -29,6 +29,7 @@ def _run_demo(db_path: str | None) -> dict[str, Any]:
         evolved = pipe.publish_menu_edition(new_edition, expected_revision=0, activate=True)
         post_req = dict(requests[0])
         post_req.pop("target_edition", None)
+        post_req["request_id"] = f"{requests[0]['request_id']}_post_evolve"
         post_evolve = pipe.process_request(post_req, target_batch_size=1)
         summary = pipe.receipts.summarize().to_dict()
         return {

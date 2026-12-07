@@ -16,10 +16,12 @@ ROUTE_SPECS: list[dict[str, str]] = [
     {"method": "GET", "path": "/routes", "summary": "Registered HTTP API endpoints"},
     {"method": "GET", "path": "/v1/menu/schema", "summary": "Active menu schema edition and history"},
     {"method": "POST", "path": "/v1/menu/schema/publish", "summary": "Publish or upgrade menu schema with optimistic lock"},
-    {"method": "POST", "path": "/v1/combo/features/pack", "summary": "Run watermark guard, encoder, PSI monitor, fallback, and batch pack"},
+    {"method": "POST", "path": "/v1/combo/features/pack", "summary": "Run watermark guard, encoder, PSI monitor, deadline arbitration, and idempotent batch pack"},
     {"method": "POST", "path": "/v1/combo/features/parity", "summary": "Verify batch=1 vs padded batch=8 feature invariance"},
     {"method": "GET", "path": "/v1/combo/receipts", "summary": "List persisted combo feature receipts and downgrade counters"},
     {"method": "GET", "path": "/v1/taste/psi", "summary": "Inspect latest taste PSI drift report and cache epoch"},
+    {"method": "POST", "path": "/v1/stores/priors", "summary": "Durably register a store prior bound to the active schema_digest"},
+    {"method": "GET", "path": "/v1/stores/priors", "summary": "List durable store priors for the active schema_digest"},
 ]
 
 
@@ -84,6 +86,18 @@ def _make_handler(pipeline: MealComboFeaturePipeline) -> type[BaseHTTPRequestHan
                     },
                 ),
                 "/v1/taste/psi": lambda: (HTTPStatus.OK, pipeline.psi_monitor.latest_summary()),
+                "/v1/stores/priors": lambda: (
+                    HTTPStatus.OK,
+                    {
+                        "schema_digest": pipeline.catalog.get_active_edition().schema_digest,
+                        "priors": [
+                            r.to_dict()
+                            for r in pipeline.prior_registry.list_for_edition(
+                                pipeline.catalog.get_active_edition()
+                            )
+                        ],
+                    },
+                ),
             }
 
             handler = get_table.get(path)
@@ -114,6 +128,18 @@ def _make_handler(pipeline: MealComboFeaturePipeline) -> type[BaseHTTPRequestHan
                     return
                 if path == "/v1/combo/features/parity":
                     res = pipeline.check_parity(body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/v1/stores/priors":
+                    store_id = str(body.get("store_id") or "").strip()
+                    prior_vector = body.get("prior_vector")
+                    if not store_id or not isinstance(prior_vector, list):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "INVALID_PRIOR_PAYLOAD", "message": "store_id and prior_vector[] are required"},
+                        )
+                        return
+                    res = pipeline.register_store_prior(store_id, [float(x) for x in prior_vector])
                     self._send_json(HTTPStatus.OK, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})

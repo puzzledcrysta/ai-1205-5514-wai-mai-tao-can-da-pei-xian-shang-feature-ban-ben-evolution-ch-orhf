@@ -52,3 +52,38 @@ class ReceiptSummaryStats:
             "distinct_digests": list(self.distinct_digests),
             "tier_counts": dict(self.tier_counts),
         }
+
+
+@dataclass(frozen=True)
+class IssuedFeatureRecord:
+    """The immutable, already-issued snapshot for a request_id.
+
+    A second pack call for the same request is a retry: the stored vector,
+    tier, mask and digest are returned untouched even if the retry carries
+    more clicks or the menu has since been republished.
+    """
+
+    request_id: str
+    event_seq: int
+    store_id: str
+    edition_id: str
+    schema_digest: str
+    downgrade_mask: int
+    fallback_tier: str
+    feature_vector: list[float]
+    batch_id: str
+    issued_at_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "event_seq": self.event_seq,
+            "store_id": self.store_id,
+            "edition_id": self.edition_id,
+            "schema_digest": self.schema_digest,
+            "downgrade_mask": self.downgrade_mask,
+            "fallback_tier": self.fallback_tier,
+            "feature_vector": list(self.feature_vector),
+            "batch_id": self.batch_id,
+            "issued_at_ms": self.issued_at_ms,
+        }

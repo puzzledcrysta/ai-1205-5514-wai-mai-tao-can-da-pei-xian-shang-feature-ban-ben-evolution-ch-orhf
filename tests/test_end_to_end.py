@@ -58,6 +58,9 @@ class TestMealComboEndToEnd(unittest.TestCase):
 
         after_req = dict(requests[0])
         after_req.pop("target_edition", None)
+        # Use a fresh request_id: the original id was already issued and its
+        # receipt is now immutable under idempotent retry semantics.
+        after_req["request_id"] = "req_lunch_101_post_evolve"
         after_res = self.pipe.process_request(after_req)
         self.assertEqual(after_res["schema_digest"], pub["edition"]["schema_digest"])
 
